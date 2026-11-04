@@ -630,6 +630,9 @@ def main():
     env_cfg.save_frequency = task_config.get("save_frequency", env_cfg.save_frequency)
     env_cfg.video_frequency = task_config.get("video_frequency", env_cfg.video_frequency)
     env_cfg.render_frequency = task_config.get("render_frequency", env_cfg.render_frequency)
+    for key in ("tactile_frequency", "visual_frequency"):
+        if key in task_config:
+            setattr(env_cfg, key, int(task_config[key]))
     if "reset_time_limit" in task_config:
         env_cfg.reset_time_limit = float(task_config["reset_time_limit"])
     if args_cli.eval_step_timeout_seconds is not None:

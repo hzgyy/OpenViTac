@@ -516,7 +516,7 @@ class Task(BaseTask):
                         UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(mat)
             build_soil_visual(self,stage,root)
 
-    def _update_render(self):
+    def _update_render(self, update_visual=True, update_tactile=True):
         if hasattr(self,'sponge_render_mesh'):
             points=self.sponge.vertex_positions[self.sponge_surface_indices].copy()
             faces=self.sponge_render_faces
@@ -530,7 +530,10 @@ class Task(BaseTask):
             mesh.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)))
             mesh.CreateExtentAttr().Set(Vt.Vec3fArray.FromNumpy(
                 np.array([points.min(axis=0),points.max(axis=0)],dtype=np.float32)))
-        super()._update_render()
+        super()._update_render(
+            update_visual=update_visual,
+            update_tactile=update_tactile,
+        )
 
     def _update_soil_visual(self):
         update_soil_visual(self)

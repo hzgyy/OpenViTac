@@ -146,14 +146,19 @@ parser.add_argument(
     help="Override env_cfg.empty_can when the selected task supports it.",
 )
 
-args_cli = parser.parse_args()
-if args_cli.gpu is not None:
-    os.environ['CUDA_VISIBLE_DEVICES'] = args_cli.gpu
+# Resolve GPU visibility before importing Isaac Lab; parse the full command only
+# after AppLauncher has registered --headless, --kit_args, and related options.
+gpu_parser = argparse.ArgumentParser(add_help=False)
+gpu_parser.add_argument("--gpu", type=str, default=None)
+gpu_args, _ = gpu_parser.parse_known_args()
+if gpu_args.gpu is not None:
+    os.environ['CUDA_VISIBLE_DEVICES'] = gpu_args.gpu
 
 from isaaclab.app import AppLauncher
 AppLauncher.add_app_launcher_args(parser)
 
 # parse the arguments
+args_cli = parser.parse_args()
 args_cli.enable_cameras = True
 args_cli.num_envs = 1
 
@@ -376,6 +381,9 @@ def main():
     env_cfg.save_frequency = task_config.get("save_frequency", env_cfg.save_frequency)
     env_cfg.video_frequency = task_config.get("video_frequency", env_cfg.video_frequency)
     env_cfg.render_frequency = task_config.get("render_frequency", env_cfg.render_frequency)
+    for key in ("tactile_frequency", "visual_frequency"):
+        if key in task_config:
+            setattr(env_cfg, key, int(task_config[key]))
     if "reset_time_limit" in task_config:
         env_cfg.reset_time_limit = float(task_config["reset_time_limit"])
     for key in (

@@ -3152,10 +3152,13 @@ class Task(BaseTask):
         observer = getattr(self, '_action_monitor', None)
         return bool(observer is not None and observer.scorer.success and not self.fractured)
 
-    def _update_render(self):
+    def _update_render(self, update_visual=True, update_tactile=True):
         if hasattr(self, '_shape_visuals') and hasattr(self, 'active_chip'):
             self._shape_visuals.sync(self.active_chip, self.fragments, self.fractured, FRAGMENT_SEAM_SCALE)
-        super()._update_render()
+        super()._update_render(
+            update_visual=update_visual,
+            update_tactile=update_tactile,
+        )
 
     def _step(self, is_save=True):
         observer = getattr(self, '_action_monitor', None)

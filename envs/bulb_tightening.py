@@ -1388,12 +1388,15 @@ class Task(LegacyBulbTask):
             for actor,element in [(self.bulb,body),(self.socket,thread),(self.seat,seat)]:
                 for mesh in actor.uipc_meshes:element.apply_to(mesh)
 
-    def _update_render(self):
+    def _update_render(self, update_visual=True, update_tactile=True):
         if hasattr(self,'bulb'):
             pose=self.bulb.get_pose() if getattr(self,'step_count',0)>0 else self.bulb.init_pose
             update_filament(self,pose=pose)
             update_bulb_surface(self,pose=pose)
-        super()._update_render()
+        super()._update_render(
+            update_visual=update_visual,
+            update_tactile=update_tactile,
+        )
 
     def create_actors(self):
         socket_pose=Pose(self.socket_position,[1.,0.,0.,0.])

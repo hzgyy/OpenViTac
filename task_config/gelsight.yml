@@ -3,7 +3,9 @@ save_dir: ./data_gelsight/
 decimation: 1
 
 save_frequency: 2
-video_frequency: 2
+tactile_frequency: 2
+visual_frequency: 6
+video_frequency: 6
 render_frequency: 0 # set to 1 to one IsaacSim App window
 
 random_texture: false # set to true to enable random texture

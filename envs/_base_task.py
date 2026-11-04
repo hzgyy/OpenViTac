@@ -100,6 +100,21 @@ def _apply_world_rotvec_delta(pose: Pose, delta_xyz, delta_rotvec):
     return Pose(target_p, target_q)
 
 
+def _clone_observation(data):
+    """Clone nested sensor output so later renders cannot mutate cached frames."""
+    if isinstance(data, dict):
+        return {key: _clone_observation(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [_clone_observation(value) for value in data]
+    if isinstance(data, tuple):
+        return tuple(_clone_observation(value) for value in data)
+    if isinstance(data, torch.Tensor):
+        return data.clone()
+    if isinstance(data, np.ndarray):
+        return data.copy()
+    return data
+
+
 XENSE_WRIST_Y_ALIGNMENT_OFFSET = -np.pi / 4
 
 
@@ -175,6 +190,10 @@ class BaseTaskCfg(DirectRLEnvCfg):
     save_frequency = 2
     video_frequency = 2
     render_frequency = 0
+    # None preserves the legacy save/eval-driven render behavior. When set,
+    # frequencies are measured in environment steps (not PhysX substeps).
+    tactile_frequency: int | None = None
+    visual_frequency: int | None = None
     video_size: tuple[int, int] | None = None
 
     ui_window_class_type = BaseEnvWindow
@@ -423,9 +442,21 @@ class BaseTask(UipcRLEnv):
     def __init__(self, cfg: BaseTaskCfg, mode:Literal['collect', 'eval'] = 'collect', render_mode=None, **kwargs):
         self.apply_scene_background(cfg)
         cfg = self.load_robot_and_sensors(cfg)
+
+        for name in ("tactile_frequency", "visual_frequency"):
+            value = getattr(cfg, name, None)
+            if value is not None:
+                value = int(value)
+                if value < 1:
+                    raise ValueError(f"{name} must be at least 1, got {value}")
+                setattr(cfg, name, value)
         
         self.cfg = cfg
         self.render_outdated = True
+        self._visual_obs_cache = None
+        self._visual_obs_step = None
+        self._tactile_obs_cache = None
+        self._tactile_obs_step = None
 
         self._setup_save()
         self.rng = np.random.default_rng()
@@ -861,11 +892,16 @@ class BaseTask(UipcRLEnv):
         }
         self.metadata = {}
         self.log = ''
+        self._visual_obs_cache = None
+        self._visual_obs_step = None
+        self._tactile_obs_cache = None
+        self._tactile_obs_step = None
 
     def pause(self):
         self.sim.pause()
 
-    def _update_render(self):
+    def _update_render(self, update_visual: bool = True, update_tactile: bool = True):
+        """Render the shared scene and selectively refresh sensor buffers."""
         self.uipc_sim.update_render_meshes()
         self._actor_manager.sync_visuals()
         self.sim.render()
@@ -873,8 +909,10 @@ class BaseTask(UipcRLEnv):
         dt = self.physics_dt * self.cfg.decimation * max(1, self.step_count - self.last_render)
         self.scene.update(dt=dt)
         self._actor_manager.update(dt=dt)
-        self._camera_manager.update(dt=dt, force_recompute=True)
-        self._tactile_manager.update(dt=dt, force_recompute=True)
+        if update_visual:
+            self._camera_manager.update(dt=dt, force_recompute=True)
+        if update_tactile:
+            self._tactile_manager.update(dt=dt, force_recompute=True)
  
         self.last_render = self.step_count
     
@@ -1043,14 +1081,37 @@ class BaseTask(UipcRLEnv):
         save_freq = (self.cfg.save_frequency > 0 and self.step_count % self.cfg.save_frequency == 0)
         video_freq = (self.cfg.video_frequency > 0 and self.step_count % self.cfg.video_frequency == 0)
         render_freq = (self.cfg.render_frequency > 0 and self.step_count % self.cfg.render_frequency == 0)
+        visual_update_due = (
+            self.cfg.visual_frequency is None
+            or self._visual_obs_step is None
+            or self.step_count - self._visual_obs_step >= self.cfg.visual_frequency
+        )
+        tactile_update_due = (
+            self.cfg.tactile_frequency is None
+            or self._tactile_obs_step is None
+            or self.step_count - self._tactile_obs_step >= self.cfg.tactile_frequency
+        )
+        sensor_render_due = (
+            self.cfg.visual_frequency is not None and visual_update_due
+        ) or (
+            self.cfg.tactile_frequency is not None and tactile_update_due
+        )
 
         self.scene.write_data_to_sim()
         for _ in range(self.cfg.decimation):
             self.sim.step(render=False)
 
-        if render_freq or (self.mode == 'collect' and is_save and save_freq) or (is_save and video_freq) \
-            or self.mode == 'eval':
-            self._update_render()
+        if (
+            sensor_render_due
+            or render_freq
+            or (self.mode == 'collect' and is_save and save_freq)
+            or (is_save and video_freq)
+            or self.mode == 'eval'
+        ):
+            self._update_render(
+                update_visual=visual_update_due,
+                update_tactile=tactile_update_due,
+            )
 
         obs = None
         if self.mode == 'collect' and is_save and save_freq:
@@ -1133,11 +1194,36 @@ class BaseTask(UipcRLEnv):
         if 'embodiment' in self.cfg.obs_data_type:
             obs['embodiment'] = self._robot_manager.get_observations(self.cfg.obs_data_type['embodiment'])
         if 'camera' in self.cfg.obs_data_type:
-            obs['observation'] = self._camera_manager.get_observations(self.cfg.obs_data_type['camera'])
+            frequency = self.cfg.visual_frequency or 1
+            if (
+                self._visual_obs_cache is None
+                or self.step_count - self._visual_obs_step >= frequency
+            ):
+                self._visual_obs_cache = _clone_observation(
+                    self._camera_manager.get_observations(self.cfg.obs_data_type['camera'])
+                )
+                self._visual_obs_step = int(self.step_count)
+            obs['observation'] = self._visual_obs_cache
         if 'tactile' in self.cfg.obs_data_type:
-            obs['tactile'] = self._tactile_manager.get_observations(self.cfg.obs_data_type['tactile'])
+            frequency = self.cfg.tactile_frequency or 1
+            if (
+                self._tactile_obs_cache is None
+                or self.step_count - self._tactile_obs_step >= frequency
+            ):
+                self._tactile_obs_cache = _clone_observation(
+                    self._tactile_manager.get_observations(self.cfg.obs_data_type['tactile'])
+                )
+                self._tactile_obs_step = int(self.step_count)
+            obs['tactile'] = self._tactile_obs_cache
         if 'actor' in self.cfg.obs_data_type:
             obs['actor'] = self._actor_manager.get_observations()
+        if self.cfg.visual_frequency is not None or self.cfg.tactile_frequency is not None:
+            obs['sensor_timing'] = {
+                'visual_sim_step': int(self._visual_obs_step) if self._visual_obs_step is not None else -1,
+                'visual_is_new': int(self._visual_obs_step == self.step_count),
+                'tactile_sim_step': int(self._tactile_obs_step) if self._tactile_obs_step is not None else -1,
+                'tactile_is_new': int(self._tactile_obs_step == self.step_count),
+            }
         return obs
     
     def clean_cache(self, mean_steps:float=0.0, result:str=None):
@@ -1187,6 +1273,10 @@ class BaseTask(UipcRLEnv):
                 self.phase_saved_counts[self.PHASE_TERMINAL]
             )
             phase_group.attrs['save_frequency'] = int(self.cfg.save_frequency)
+            if self.cfg.visual_frequency is not None:
+                phase_group.attrs['visual_frequency'] = int(self.cfg.visual_frequency)
+            if self.cfg.tactile_frequency is not None:
+                phase_group.attrs['tactile_frequency'] = int(self.cfg.tactile_frequency)
             phase_group.attrs['terminal_reason'] = self.terminal_reason or ''
             hdf5_file.attrs['instruction'] = self.instruction
             hdf5_file.attrs['episode_context_json'] = json.dumps(

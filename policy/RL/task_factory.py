@@ -72,6 +72,9 @@ def create_task(
     )
     env_config.video_frequency = int(video_frequency)
     env_config.render_frequency = 0
+    for name in ("tactile_frequency", "visual_frequency"):
+        if name in source:
+            setattr(env_config, name, int(source[name]))
     env_config.obs_data_type = source.get("observations", {})
     env_config.random_texture = bool(source.get("random_texture", False))
     env_config.step_lim = int(step_limit)

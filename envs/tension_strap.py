@@ -993,7 +993,7 @@ class Task(BaseTask):
         return bool(self._stage_scorer is not None and self._stage_scorer.success
                     and self.failure is None and self.plan_success)
 
-    def _update_render(self):
+    def _update_render(self, update_visual=True, update_tactile=True):
         surface=getattr(self,'broken_strap_surface',None)
         if surface is not None:
             from pxr import Vt
@@ -1008,7 +1008,10 @@ class Task(BaseTask):
             mesh.CreateNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)))
             mesh.CreateExtentAttr().Set(Vt.Vec3fArray.FromNumpy(
                 np.array([points.min(0),points.max(0)],dtype=np.float32)))
-        super()._update_render()
+        super()._update_render(
+            update_visual=update_visual,
+            update_tactile=update_tactile,
+        )
 
     def get_frame_shot(self, obs):
         return BaseTask.get_frame_shot(self, obs)
