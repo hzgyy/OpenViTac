@@ -1640,7 +1640,7 @@ class Task(LegacyBulbTask):
         with (self.work/'trace.jsonl').open('a') as f: f.write(json.dumps(row)+'\n')
         return row
 
-    def _step(self,is_save=True):
+    def _step(self, is_save=True, update_sensors=True):
         active=getattr(self,'_monitor_bulb',False) and not self.fractured
         if active and hasattr(self,'bulb_fragments'):
             from ._force_task_utils import capture_geometry_state
@@ -1654,7 +1654,7 @@ class Task(LegacyBulbTask):
             Logger.set_level(Logger.Info)
             print(f'BULB_SOLVER_DIAGNOSTIC_BEGIN step={self.step_count+1}',flush=True)
         try:
-            super()._step(is_save=is_save)
+            super()._step(is_save=is_save, update_sensors=update_sensors)
         finally:
             if log_solver:
                 Logger.set_level(Logger.Warn)

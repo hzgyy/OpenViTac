@@ -588,12 +588,12 @@ class Task(BaseTask):
         self.metadata['strap_acceptance']=self._stage_scorer.snapshot()
         return result
 
-    def _step(self,is_save=True):
+    def _step(self, is_save=True, update_sensors=True):
         active=getattr(self,'_monitor_strap',False)
         if active and not self.ruptured and self.failure is None:
             self._rupture_previous_state=capture_state(self.uipc_sim)
         previous_step=self.step_count
-        super()._step(is_save=is_save)
+        super()._step(is_save=is_save, update_sensors=update_sensors)
         if not active or self.step_count==previous_step:
             return
         row=self._measure()

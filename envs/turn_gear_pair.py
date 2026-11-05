@@ -357,11 +357,11 @@ class Task(BaseTask):
         self.metadata["gear_drive_mode"] = "wrist_soft_joint_real_mesh_1_to_1"
         self.metadata["gear_drive_enabled_initial"] = True
 
-    def _step(self, is_save: bool = True):
+    def _step(self, is_save: bool = True, update_sensors: bool = True):
         # The full-mesh UIPC revolute joint is prohibitively slow with Xense
         # contact. Drive real-gear transform targets from measured wrist motion.
         self._sync_driven_gears_to_gripper()
-        result = super()._step(is_save=is_save)
+        result = super()._step(is_save=is_save, update_sensors=update_sensors)
         self._record_robotiq_grasp_clearance()
         return result
 

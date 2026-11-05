@@ -153,6 +153,7 @@ SENSOR_RUNTIME_DEFAULTS: dict[str, dict[str, Any]] = {
         "reset_first_frame_steps": 5,
         "reset_after_actor_steps": 20,
         "reset_final_steps": 5,
+        "reset_render_warmup_steps": 1,
     },
     "neote": {
         "video_size": (960, 320),
@@ -160,6 +161,7 @@ SENSOR_RUNTIME_DEFAULTS: dict[str, dict[str, Any]] = {
         "reset_first_frame_steps": 5,
         "reset_after_actor_steps": 20,
         "reset_final_steps": 5,
+        "reset_render_warmup_steps": 32,
     },
     "xensews": {
         "video_size": (1760, 700),
@@ -167,6 +169,7 @@ SENSOR_RUNTIME_DEFAULTS: dict[str, dict[str, Any]] = {
         "reset_first_frame_steps": 1,
         "reset_after_actor_steps": 20,
         "reset_final_steps": 5,
+        "reset_render_warmup_steps": 32,
     },
 }
 
@@ -209,7 +212,7 @@ class BaseTaskCfg(DirectRLEnvCfg):
     reset_first_frame_steps: int | None = None
     reset_after_actor_steps: int | None = None
     reset_final_steps: int | None = None
-    reset_render_warmup_steps: int = 32
+    reset_render_warmup_steps: int | None = None
     eval_step_timeout_seconds: float = 0.0
     xense_marker_reference_max_settle_steps = 180
     xense_marker_reference_stable_steps = 8
@@ -455,8 +458,10 @@ class BaseTask(UipcRLEnv):
         self.render_outdated = True
         self._visual_obs_cache = None
         self._visual_obs_step = None
+        self._visual_render_step = None
         self._tactile_obs_cache = None
         self._tactile_obs_step = None
+        self._tactile_render_step = None
 
         self._setup_save()
         self.rng = np.random.default_rng()
@@ -686,13 +691,13 @@ class BaseTask(UipcRLEnv):
         if self.first_frame is None:
             reset_test_start = time.perf_counter()
             for _ in range(int(getattr(self.cfg, 'reset_first_frame_steps', 5))):
-                self._step(is_save=False)
+                self._step(is_save=False, update_sensors=False)
                 reset_test_cost = time.perf_counter() - reset_test_start
                 if reset_test_cost > self.cfg.reset_time_limit:
                     raise RuntimeError(
                         f'Timeout: reset exceed time limit of {self.cfg.reset_time_limit} s, cost {reset_test_cost} s.'
                     )
-            self._update_render()
+            self._update_render(update_visual=False, update_tactile=False)
 
             self.first_frame = self.uipc_sim.world.frame()
             self.uipc_sim.save_frame()
@@ -705,13 +710,13 @@ class BaseTask(UipcRLEnv):
 
             reset_test_start = time.perf_counter()
             for _ in range(int(getattr(self.cfg, 'reset_after_actor_steps', 20))):
-                self._step(is_save=save_reset_steps)
+                self._step(is_save=save_reset_steps, update_sensors=False)
                 reset_test_cost = time.perf_counter() - reset_test_start
                 if reset_test_cost > self.cfg.reset_time_limit:
                     raise RuntimeError(
                         f'Timeout: reset exceed time limit of {self.cfg.reset_time_limit} s, cost {reset_test_cost} s.'
                     )
-            self._update_render()
+            self._update_render(update_visual=False, update_tactile=False)
 
         if instructions is not None:
             self.set_instruction(self.rng.choice(instructions))
@@ -721,14 +726,19 @@ class BaseTask(UipcRLEnv):
         
         reset_test_start = time.perf_counter()
         for _ in range(int(getattr(self.cfg, 'reset_final_steps', 5))):
-            self._step(is_save=save_reset_steps)
+            self._step(is_save=save_reset_steps, update_sensors=False)
             reset_test_cost = time.perf_counter() - reset_test_start
             if reset_test_cost > self.cfg.reset_time_limit:
                 raise RuntimeError(
                     f'Timeout: reset exceed time limit of {self.cfg.reset_time_limit} s, cost {reset_test_cost} s.'
                 )
-        for _ in range(int(getattr(self.cfg, 'reset_render_warmup_steps', 32))):
-            self._update_render()
+        render_warmup_steps = int(getattr(self.cfg, 'reset_render_warmup_steps', 1))
+        for warmup_idx in range(render_warmup_steps):
+            refresh_sensors = warmup_idx == render_warmup_steps - 1
+            self._update_render(
+                update_visual=refresh_sensors,
+                update_tactile=refresh_sensors,
+            )
 
         is_xsense = str(self.cfg.tactile_sensor_type).startswith('xense')
         marker_reference_settle_steps = 0
@@ -757,7 +767,7 @@ class BaseTask(UipcRLEnv):
                     break
                 if marker_reference_settle_steps >= max_settle_steps:
                     break
-                self._step(is_save=False)
+                self._step(is_save=False, update_sensors=False)
                 self._update_render()
                 marker_reference_settle_steps += 1
             if marker_reference_stable_steps < required_stable_steps:
@@ -792,7 +802,7 @@ class BaseTask(UipcRLEnv):
             self._actor_manager.update(dt=0.0)
             reset_test_start = time.perf_counter()
             for _ in range(int(getattr(self.cfg, 'reset_final_steps', 5))):
-                self._step(is_save=save_reset_steps)
+                self._step(is_save=save_reset_steps, update_sensors=False)
                 reset_test_cost = time.perf_counter() - reset_test_start
                 if reset_test_cost > self.cfg.reset_time_limit:
                     raise RuntimeError(
@@ -819,8 +829,12 @@ class BaseTask(UipcRLEnv):
             if getattr(self.cfg, "final_acceptance_contract", False) and self.cfg.video_frequency > 0:
                 self.video_handler.write(self.get_frame_shot(boundary_observation))
 
-        # update render to avoid artifacts
-        for _ in range(5):
+        # Refresh after marker-reference setup or scripted preparation only when
+        # the sensors have not already been updated at this simulation step.
+        if (
+            self._visual_render_step != self.step_count
+            or self._tactile_render_step != self.step_count
+        ):
             self._update_render()
 
         if self.mode == 'eval':
@@ -894,8 +908,10 @@ class BaseTask(UipcRLEnv):
         self.log = ''
         self._visual_obs_cache = None
         self._visual_obs_step = None
+        self._visual_render_step = None
         self._tactile_obs_cache = None
         self._tactile_obs_step = None
+        self._tactile_render_step = None
 
     def pause(self):
         self.sim.pause()
@@ -911,8 +927,10 @@ class BaseTask(UipcRLEnv):
         self._actor_manager.update(dt=dt)
         if update_visual:
             self._camera_manager.update(dt=dt, force_recompute=True)
+            self._visual_render_step = int(self.step_count)
         if update_tactile:
             self._tactile_manager.update(dt=dt, force_recompute=True)
+            self._tactile_render_step = int(self.step_count)
  
         self.last_render = self.step_count
     
@@ -1069,7 +1087,7 @@ class BaseTask(UipcRLEnv):
                       f', {step_status}')
         return log
 
-    def _step(self, is_save:bool=True):
+    def _step(self, is_save:bool=True, update_sensors:bool=True):
         if self.plan_success is False:
             return 
         
@@ -1083,19 +1101,25 @@ class BaseTask(UipcRLEnv):
         render_freq = (self.cfg.render_frequency > 0 and self.step_count % self.cfg.render_frequency == 0)
         visual_update_due = (
             self.cfg.visual_frequency is None
-            or self._visual_obs_step is None
-            or self.step_count - self._visual_obs_step >= self.cfg.visual_frequency
+            or self._visual_render_step is None
+            or self.step_count - self._visual_render_step >= self.cfg.visual_frequency
         )
         tactile_update_due = (
             self.cfg.tactile_frequency is None
-            or self._tactile_obs_step is None
-            or self.step_count - self._tactile_obs_step >= self.cfg.tactile_frequency
+            or self._tactile_render_step is None
+            or self.step_count - self._tactile_render_step >= self.cfg.tactile_frequency
         )
         sensor_render_due = (
             self.cfg.visual_frequency is not None and visual_update_due
         ) or (
             self.cfg.tactile_frequency is not None and tactile_update_due
         )
+        sensor_render_due = update_sensors and sensor_render_due
+        legacy_eval_render = self.mode == 'eval' and (
+            self.cfg.visual_frequency is None
+            or self.cfg.tactile_frequency is None
+        )
+        legacy_eval_render = update_sensors and legacy_eval_render
 
         self.scene.write_data_to_sim()
         for _ in range(self.cfg.decimation):
@@ -1106,11 +1130,11 @@ class BaseTask(UipcRLEnv):
             or render_freq
             or (self.mode == 'collect' and is_save and save_freq)
             or (is_save and video_freq)
-            or self.mode == 'eval'
+            or legacy_eval_render
         ):
             self._update_render(
-                update_visual=visual_update_due,
-                update_tactile=tactile_update_due,
+                update_visual=update_sensors and visual_update_due,
+                update_tactile=update_sensors and tactile_update_due,
             )
 
         obs = None
@@ -1194,26 +1218,38 @@ class BaseTask(UipcRLEnv):
         if 'embodiment' in self.cfg.obs_data_type:
             obs['embodiment'] = self._robot_manager.get_observations(self.cfg.obs_data_type['embodiment'])
         if 'camera' in self.cfg.obs_data_type:
-            frequency = self.cfg.visual_frequency or 1
             if (
                 self._visual_obs_cache is None
-                or self.step_count - self._visual_obs_step >= frequency
+                or (
+                    self._visual_render_step is not None
+                    and self._visual_render_step != self._visual_obs_step
+                )
             ):
                 self._visual_obs_cache = _clone_observation(
                     self._camera_manager.get_observations(self.cfg.obs_data_type['camera'])
                 )
-                self._visual_obs_step = int(self.step_count)
+                self._visual_obs_step = (
+                    int(self._visual_render_step)
+                    if self._visual_render_step is not None
+                    else int(self.step_count)
+                )
             obs['observation'] = self._visual_obs_cache
         if 'tactile' in self.cfg.obs_data_type:
-            frequency = self.cfg.tactile_frequency or 1
             if (
                 self._tactile_obs_cache is None
-                or self.step_count - self._tactile_obs_step >= frequency
+                or (
+                    self._tactile_render_step is not None
+                    and self._tactile_render_step != self._tactile_obs_step
+                )
             ):
                 self._tactile_obs_cache = _clone_observation(
                     self._tactile_manager.get_observations(self.cfg.obs_data_type['tactile'])
                 )
-                self._tactile_obs_step = int(self.step_count)
+                self._tactile_obs_step = (
+                    int(self._tactile_render_step)
+                    if self._tactile_render_step is not None
+                    else int(self.step_count)
+                )
             obs['tactile'] = self._tactile_obs_cache
         if 'actor' in self.cfg.obs_data_type:
             obs['actor'] = self._actor_manager.get_observations()

@@ -2132,11 +2132,11 @@ class Task(BaseTask):
             'impact_speed_m_s': impact_speed,
             'model': 'threshold fracture with free fragments; no injected kick'}
 
-    def _advance_chip_physics(self, is_save: bool = True):
+    def _advance_chip_physics(self, is_save: bool = True, update_sensors: bool = True):
         if not self.fractured and (self.monitor_chip_contact or self._chip_damage_armed):
             self._fracture_previous_geometry = capture_geometry_state(self.uipc_sim)
         previous_step = self.step_count
-        super()._step(is_save=is_save)
+        super()._step(is_save=is_save, update_sensors=update_sensors)
         if self.step_count <= previous_step:
             return
         if self._fragment_release_pending:
@@ -3160,12 +3160,12 @@ class Task(BaseTask):
             update_tactile=update_tactile,
         )
 
-    def _step(self, is_save=True):
+    def _step(self, is_save=True, update_sensors=True):
         observer = getattr(self, '_action_monitor', None)
         if observer is not None and observer.scorer.success:
             return
         previous_step = self.step_count
-        self._advance_chip_physics(is_save=is_save)
+        self._advance_chip_physics(is_save=is_save, update_sensors=update_sensors)
         if (self.step_count > previous_step and observer is None
                 and getattr(self, '_reset_support_trace', None) is not None):
             vertices = self.active_chip.vertices

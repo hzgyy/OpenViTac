@@ -688,9 +688,9 @@ class Task(BaseTask):
         self._recorded_step=self.step_count
         return row
 
-    def _step(self,is_save=True):
+    def _step(self, is_save=True, update_sensors=True):
         previous_step=self.step_count
-        super()._step(is_save=is_save)
+        super()._step(is_save=is_save, update_sensors=update_sensors)
         if self.step_count==previous_step or not getattr(self,'_monitor_wiping',False):return
         if not self._sponge_free:
             depth=self._tactile_manager.get_min_depth().detach().cpu().numpy().reshape(-1)
