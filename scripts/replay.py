@@ -34,6 +34,36 @@ parser.add_argument(
     type=str,
     default=None,
 )
+parser.add_argument(
+    "--data-root",
+    type=Path,
+    default=None,
+    help="Dataset root. Supports OpenViTac HDF5 directories and LeRobot v2.1 datasets.",
+)
+parser.add_argument(
+    "--episode-index",
+    type=int,
+    default=None,
+    help="Replay one LeRobot episode index. By default all discovered episodes are replayed.",
+)
+parser.add_argument(
+    "--max-episodes",
+    type=int,
+    default=None,
+    help="Limit the number of replayed episodes after filtering.",
+)
+parser.add_argument(
+    "--action-repeat",
+    type=int,
+    default=2,
+    help="Number of 120 Hz simulation steps per dataset action. Use 2 for 60 Hz data.",
+)
+parser.add_argument(
+    "--target-offset",
+    type=int,
+    default=1,
+    help="Use state[t + offset] as the absolute joint target for observation t.",
+)
 AppLauncher.add_app_launcher_args(parser)
 
 # parse the arguments
@@ -41,6 +71,25 @@ args_cli = parser.parse_args()
 args_cli.enable_cameras = True
 args_cli.livestream = 2
 args_cli.num_envs = 1
+
+if args_cli.action_repeat < 1:
+    parser.error("--action-repeat must be at least 1")
+if args_cli.target_offset < 1:
+    parser.error("--target-offset must be at least 1")
+if args_cli.max_episodes is not None and args_cli.max_episodes < 1:
+    parser.error("--max-episodes must be at least 1")
+
+# Fail before launching Isaac Sim when the optional Parquet reader is missing.
+if args_cli.data_root is not None:
+    candidate_root = args_cli.data_root.expanduser()
+    if (candidate_root / "meta" / "info.json").is_file():
+        try:
+            import pyarrow.parquet  # noqa: F401
+        except ImportError:
+            parser.error(
+                "LeRobot replay requires pyarrow in the active Python environment "
+                "(for example: python -m pip install pyarrow)."
+            )
 
 if args_cli.gpu is not None:
     os.environ['CUDA_VISIBLE_DEVICES'] = args_cli.gpu
@@ -65,45 +114,166 @@ def log(msg):
         f.write(msg + '\n')
     print(msg)
 
-def replay(task: 'BaseTask', seed, data_path:Path):
+def load_trajectory(data_path: Path):
+    """Load the numeric trajectory needed for absolute-joint replay."""
+    if data_path.suffix in ('.hdf5', '.h5'):
+        traj_data = HDF5Handler().load_hdf5(data_path)
+        joint = np.asarray(traj_data['embodiment']['joint'], dtype=np.float32)
+        qpos = joint[:, :8]
+        ee_position = np.asarray(traj_data['embodiment']['ee'], dtype=np.float32)[:, :3]
+        return qpos, ee_position
+
+    if data_path.suffix != '.parquet':
+        raise ValueError(f"Unsupported replay data file: {data_path}")
+
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise RuntimeError("LeRobot Parquet replay requires pyarrow") from exc
+
+    table = pq.read_table(data_path)
+    required = {
+        'observation.joint_position',
+        'observation.finger_position',
+        'observation.eef_pose_quaternion',
+    }
+    missing = sorted(required.difference(table.schema.names))
+    if missing:
+        raise KeyError(f"{data_path}: missing required columns {missing}")
+
+    joint = np.asarray(
+        table['observation.joint_position'].to_pylist(), dtype=np.float32
+    )
+    finger = np.asarray(
+        table['observation.finger_position'].to_pylist(), dtype=np.float32
+    )
+    ee_pose = np.asarray(
+        table['observation.eef_pose_quaternion'].to_pylist(), dtype=np.float32
+    )
+    if joint.ndim != 2 or joint.shape[1] != 7:
+        raise ValueError(f"{data_path}: expected joint_position [T,7], got {joint.shape}")
+    if finger.ndim != 2 or finger.shape[1] < 1:
+        raise ValueError(f"{data_path}: expected finger_position [T,>=1], got {finger.shape}")
+    if ee_pose.ndim != 2 or ee_pose.shape[1] != 7:
+        raise ValueError(f"{data_path}: expected eef_pose_quaternion [T,7], got {ee_pose.shape}")
+
+    # qpos action semantics: seven arm joints in radians and one finger joint in metres.
+    qpos = np.concatenate([joint, finger[:, :1]], axis=1)
+    return qpos, ee_pose[:, :3]
+
+
+def discover_lerobot_episodes(data_root: Path):
+    """Return (source_seed, parquet_path) pairs from conversion metadata."""
+    info_path = data_root / 'meta' / 'info.json'
+    manifest_path = data_root / 'meta' / 'conversion_manifest.jsonl'
+    if not info_path.is_file() or not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Expected LeRobot metadata at {info_path} and {manifest_path}"
+        )
+
+    with open(info_path, 'r', encoding='utf-8') as f:
+        info = json.load(f)
+    with open(manifest_path, 'r', encoding='utf-8') as f:
+        manifest = [json.loads(line) for line in f if line.strip()]
+
+    if args_cli.episode_index is not None:
+        manifest = [
+            item for item in manifest
+            if int(item['episode_index']) == args_cli.episode_index
+        ]
+    manifest.sort(key=lambda item: int(item['episode_index']))
+    if args_cli.max_episodes is not None:
+        manifest = manifest[:args_cli.max_episodes]
+    if not manifest:
+        raise ValueError(
+            f"No LeRobot episodes matched episode_index={args_cli.episode_index}"
+        )
+
+    chunks_size = int(info.get('chunks_size', 1000))
+    data_template = info.get(
+        'data_path',
+        'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
+    )
+    episodes = []
+    for item in manifest:
+        episode_index = int(item['episode_index'])
+        try:
+            seed = int(item['source_episode_id'])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Episode {episode_index} has no integer source_episode_id/seed"
+            ) from exc
+        relative_path = data_template.format(
+            episode_chunk=episode_index // chunks_size,
+            episode_index=episode_index,
+        )
+        parquet_path = data_root / relative_path
+        if not parquet_path.is_file():
+            raise FileNotFoundError(parquet_path)
+        episodes.append((seed, parquet_path))
+    return episodes
+
+
+def replay(task: 'BaseTask', seed, data_path:Path, action_repeat: int, target_offset: int):
     eval_start = time.perf_counter()
     task.reset(seed=seed)
 
     succ = False
-    traj_data = HDF5Handler().load_hdf5(data_path)
-    qpos_list = torch.from_numpy(traj_data['embodiment']['joint'][:, :8]).to(device=task.device)
-    # vel_list = torch.from_numpy(traj_data['embodiment']['vel'][:, :8]).to(device=task.device)
-    ee_list = torch.from_numpy(traj_data['embodiment']['ee'][:, :3]).to(device=task.device)
-    
-    # select = np.arange(1, qpos_list.shape[0], 2)
-    # qpos_list = qpos_list[select]
-    # vel_list = vel_list[select]
-    # ee_list = ee_list[select]
-    
-    traj_list = []
-    for idx in np.arange(0, qpos_list.shape[0], 2):
-        action = qpos_list[idx]
+    qpos, ee_position = load_trajectory(data_path)
+    if len(qpos) <= target_offset:
+        raise ValueError(
+            f"{data_path}: trajectory length {len(qpos)} is not greater than target_offset={target_offset}"
+        )
+    qpos_list = torch.as_tensor(qpos, dtype=torch.float32, device=task.device)
+    ee_list = torch.as_tensor(ee_position, dtype=torch.float32, device=task.device)
 
-        exec_succ, eval_succ = task.take_action(action, action_type='qpos', force=True)
-        observation = task._get_observations()
+    initial_observation = task._get_observations()
+    initial_joint = initial_observation['embodiment']['joint'][:8]
+    initial_error = torch.max(torch.abs(qpos_list[0] - initial_joint)).item()
+    log(
+        f"Seed {seed}: replay {data_path.name}, frames={len(qpos_list)}, "
+        f"target_offset={target_offset}, action_repeat={action_repeat}, "
+        f"initial_qpos_max_error={initial_error:.6f}"
+    )
+
+    traj_list = []
+    action = None
+    for obs_idx in range(0, qpos_list.shape[0] - target_offset):
+        target_idx = obs_idx + target_offset
+        action = qpos_list[target_idx]
+
+        observation, _, terminated, truncated, info = task.env_step(
+            action,
+            action_type='qpos',
+            force=True,
+            action_repeat=action_repeat,
+        )
+        exec_succ = bool(info['exec_success'])
+        eval_succ = bool(info['success'])
         arm_dis = torch.abs(action[:7] - observation['embodiment']['joint'][:7])
         gripper_dis = torch.abs(action[7] - observation['embodiment']['joint'][7:])
-        ee_dis = torch.abs(ee_list[idx] - observation['embodiment']['ee'][:3])
+        ee_dis = torch.abs(ee_list[target_idx] - observation['embodiment']['ee'][:3])
 
         if torch.any(gripper_dis > 1e-3) or torch.any(ee_dis > 1e-3):
-            log(f"[{idx:3d}] arm_dis: {np.max(arm_dis.cpu().numpy())}, gripper_dis: {np.max(gripper_dis.cpu().numpy())}, ee_dis: {ee_dis.cpu().numpy()}, eval_succ: {eval_succ}, exec_succ: {exec_succ}")
+            log(f"[{obs_idx:3d}->{target_idx:3d}] arm_dis: {np.max(arm_dis.cpu().numpy())}, gripper_dis: {np.max(gripper_dis.cpu().numpy())}, ee_dis: {ee_dis.cpu().numpy()}, eval_succ: {eval_succ}, exec_succ: {exec_succ}")
         
         traj_list.append({
-            'target_ee': ee_list[idx].cpu().tolist(),
+            'observation_index': obs_idx,
+            'target_index': target_idx,
+            'target_ee': ee_list[target_idx].cpu().tolist(),
             'target_action': action.cpu().tolist(),
             'result_qpos': observation['embodiment']['joint'][:8].cpu().tolist(),
             'result_ee': observation['embodiment']['ee'][:3].cpu().tolist(),
         })
-    
-    for _ in range(50):
-        exec_succ, eval_succ = task.take_action(action, action_type='qpos', force=True)
-        if eval_succ:
+
+        if terminated or truncated or not exec_succ:
             break
+
+    if action is not None and not task.eval_success:
+        for _ in range(50):
+            exec_succ, eval_succ = task.take_action(action, action_type='qpos', force=True)
+            if eval_succ:
+                break
  
     seed_root = task.save_root / 'replay_traj'
     seed_root.mkdir(parents=True, exist_ok=True)
@@ -118,11 +288,15 @@ def replay(task: 'BaseTask', seed, data_path:Path):
     task.clean_cache(result=succ_status)
     return succ_status, eval_cost
 
-def replay_seeds(task: 'BaseTask', data):
+def replay_seeds(task: 'BaseTask', data, action_repeat: int, target_offset: int):
     test_num, succ_num = 0, 0
     for seed, data_path in data:
         test_num += 1
-        result, eval_cost = replay(task, seed, data_path)
+        result, eval_cost = replay(
+            task, seed, data_path,
+            action_repeat=action_repeat,
+            target_offset=target_offset,
+        )
         succ_num += 1 if result == 'success' else 0
         log(f"[{test_num:<3d}] Seed {seed} {result} after {eval_cost:.2f} s.\n"
         f"steps: {task.step_count:<5d}, actions: {task.take_action_cnt:<5d}.\n"
@@ -173,7 +347,27 @@ def main():
     env_cfg.obs_data_type = task_config.get("observations", {})
     env_cfg.save_frequency = task_config.get("save_frequency", env_cfg.save_frequency)
     env_cfg.video_frequency = task_config.get("video_frequency", env_cfg.video_frequency)
+    env_cfg.render_frequency = task_config.get("render_frequency", env_cfg.render_frequency)
+    for key in ("tactile_frequency", "visual_frequency"):
+        if key in task_config:
+            setattr(env_cfg, key, int(task_config[key]))
+    env_cfg.tactile_sensor_type = task_config.get(
+        "sensor_type", getattr(env_cfg, "tactile_sensor_type", "gsmini")
+    )
     env_cfg.random_texture = task_config.get("random_texture", False)
+    env_cfg.save_pre_move = task_config.get(
+        "save_pre_move", getattr(env_cfg, "save_pre_move", False)
+    )
+    env_cfg.skip_pre_move = bool(
+        task_config.get("skip_pre_move", getattr(env_cfg, "skip_pre_move", False))
+    )
+    default_eval_delay = 0 if env_cfg.skip_pre_move else getattr(env_cfg, "eval_start_delay_steps", 20)
+    env_cfg.eval_start_delay_steps = int(
+        task_config.get("eval_start_delay_steps", default_eval_delay)
+    )
+    env_cfg.tactile_video_key = task_config.get(
+        "tactile_video_key", env_cfg.tactile_video_key
+    )
 
     env_cfg.scene.num_envs = 1
     env_cfg.sim.device = args_cli.device if args_cli.device is not None \
@@ -188,8 +382,16 @@ def main():
     log(f"Task Config: {task_config_file.absolute()}") 
     log(f"Task init finish in {task_init_cost:.2f} seconds.")
     
-    data_root = Path(__file__).parent.parent / 'data' / task_file_name / task_config_name
-    if (data_root / 'hdf5').exists():
+    data_root = args_cli.data_root
+    if data_root is not None:
+        data_root = data_root.expanduser().resolve()
+    else:
+        data_root = Path(__file__).parent.parent / 'data' / task_file_name / task_config_file.stem
+
+    if (data_root / 'meta' / 'info.json').is_file():
+        print(f"Found LeRobot data in {data_root}, start replaying.")
+        data = discover_lerobot_episodes(data_root)
+    elif (data_root / 'hdf5').exists():
         print(f"Found hdf5 data in {data_root / 'hdf5'}, start replaying.")
         # self collect data
         data_root = data_root / 'hdf5'
@@ -204,10 +406,21 @@ def main():
         for k, v in metadata.items():
             if (data_root / f'{k}.hdf5').exists() and 'seed' in v:
                 data.append((int(v['seed']), data_root / f'{k}.hdf5'))
+
+        if args_cli.max_episodes is not None:
+            data = data[:args_cli.max_episodes]
+
+    if not data:
+        raise RuntimeError(f"No replay episodes found in {data_root}")
  
     log(f"Start replaying {len(data)} seeds from {data_root}.")
 
-    results = replay_seeds(task, data=data)
+    results = replay_seeds(
+        task,
+        data=data,
+        action_repeat=args_cli.action_repeat,
+        target_offset=args_cli.target_offset,
+    )
     log(f"Final Result: {results['succ_num']}/{results['test_num']}({results['succ_num']/results['test_num']*100:.2f}%) success.")
     
     task.close()
