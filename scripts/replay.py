@@ -55,14 +55,42 @@ parser.add_argument(
 parser.add_argument(
     "--action-repeat",
     type=int,
-    default=2,
-    help="Number of 120 Hz simulation steps per dataset action. Use 2 for 60 Hz data.",
+    default=None,
+    help=(
+        "Number of 120 Hz simulation steps per dataset action. Defaults to 2. "
+        "Cannot be combined with --control-freq."
+    ),
 )
 parser.add_argument(
+    "--sample-stride",
     "--target-offset",
+    dest="sample_stride",
     type=int,
-    default=1,
-    help="Use state[t + offset] as the absolute joint target for observation t.",
+    default=None,
+    help=(
+        "Downsample stride on the source trajectory. A stride of 2 replays "
+        "p0->p2->p4. --target-offset is retained as a legacy alias. "
+        "Defaults to 1 and cannot be combined with --control-freq."
+    ),
+)
+parser.add_argument(
+    "--control-freq",
+    "--control_freq",
+    dest="control_freq",
+    type=int,
+    default=None,
+    help=(
+        "Replay action frequency in Hz. Derives both sample stride and the "
+        "number of 120 Hz simulation steps per action."
+    ),
+)
+parser.add_argument(
+    "--source-freq",
+    "--source_freq",
+    dest="source_freq",
+    type=int,
+    default=60,
+    help="Source trajectory frequency in Hz used with --control-freq (default: 60).",
 )
 AppLauncher.add_app_launcher_args(parser)
 
@@ -72,10 +100,28 @@ args_cli.enable_cameras = True
 args_cli.livestream = 2
 args_cli.num_envs = 1
 
+if args_cli.control_freq is not None:
+    if args_cli.action_repeat is not None or args_cli.sample_stride is not None:
+        parser.error(
+            "--control-freq cannot be combined with --action-repeat, "
+            "--sample-stride, or --target-offset"
+        )
+    if args_cli.control_freq < 1 or args_cli.source_freq < 1:
+        parser.error("--control-freq and --source-freq must be positive")
+    if args_cli.source_freq % args_cli.control_freq != 0:
+        parser.error("--source-freq must be an integer multiple of --control-freq")
+    if 120 % args_cli.control_freq != 0:
+        parser.error("120 Hz simulation frequency must be divisible by --control-freq")
+    args_cli.sample_stride = args_cli.source_freq // args_cli.control_freq
+    args_cli.action_repeat = 120 // args_cli.control_freq
+else:
+    args_cli.sample_stride = 1 if args_cli.sample_stride is None else args_cli.sample_stride
+    args_cli.action_repeat = 2 if args_cli.action_repeat is None else args_cli.action_repeat
+
 if args_cli.action_repeat < 1:
     parser.error("--action-repeat must be at least 1")
-if args_cli.target_offset < 1:
-    parser.error("--target-offset must be at least 1")
+if args_cli.sample_stride < 1:
+    parser.error("--sample-stride must be at least 1")
 if args_cli.max_episodes is not None and args_cli.max_episodes < 1:
     parser.error("--max-episodes must be at least 1")
 
@@ -214,15 +260,16 @@ def discover_lerobot_episodes(data_root: Path):
     return episodes
 
 
-def replay(task: 'BaseTask', seed, data_path:Path, action_repeat: int, target_offset: int):
+def replay(task: 'BaseTask', seed, data_path:Path, action_repeat: int, sample_stride: int):
     eval_start = time.perf_counter()
     task.reset(seed=seed)
 
     succ = False
     qpos, ee_position = load_trajectory(data_path)
-    if len(qpos) <= target_offset:
+    if len(qpos) <= sample_stride:
         raise ValueError(
-            f"{data_path}: trajectory length {len(qpos)} is not greater than target_offset={target_offset}"
+            f"{data_path}: trajectory length {len(qpos)} is not greater than "
+            f"sample_stride={sample_stride}"
         )
     qpos_list = torch.as_tensor(qpos, dtype=torch.float32, device=task.device)
     ee_list = torch.as_tensor(ee_position, dtype=torch.float32, device=task.device)
@@ -232,14 +279,14 @@ def replay(task: 'BaseTask', seed, data_path:Path, action_repeat: int, target_of
     initial_error = torch.max(torch.abs(qpos_list[0] - initial_joint)).item()
     log(
         f"Seed {seed}: replay {data_path.name}, frames={len(qpos_list)}, "
-        f"target_offset={target_offset}, action_repeat={action_repeat}, "
+        f"sample_stride={sample_stride}, action_repeat={action_repeat}, "
         f"initial_qpos_max_error={initial_error:.6f}"
     )
 
     traj_list = []
     action = None
-    for obs_idx in range(0, qpos_list.shape[0] - target_offset):
-        target_idx = obs_idx + target_offset
+    for obs_idx in range(0, qpos_list.shape[0] - sample_stride, sample_stride):
+        target_idx = obs_idx + sample_stride
         action = qpos_list[target_idx]
 
         observation, _, terminated, truncated, info = task.env_step(
@@ -262,6 +309,7 @@ def replay(task: 'BaseTask', seed, data_path:Path, action_repeat: int, target_of
             'target_index': target_idx,
             'target_ee': ee_list[target_idx].cpu().tolist(),
             'target_action': action.cpu().tolist(),
+            'target_delta_qpos': (action - qpos_list[obs_idx]).cpu().tolist(),
             'result_qpos': observation['embodiment']['joint'][:8].cpu().tolist(),
             'result_ee': observation['embodiment']['ee'][:3].cpu().tolist(),
         })
@@ -288,14 +336,14 @@ def replay(task: 'BaseTask', seed, data_path:Path, action_repeat: int, target_of
     task.clean_cache(result=succ_status)
     return succ_status, eval_cost
 
-def replay_seeds(task: 'BaseTask', data, action_repeat: int, target_offset: int):
+def replay_seeds(task: 'BaseTask', data, action_repeat: int, sample_stride: int):
     test_num, succ_num = 0, 0
     for seed, data_path in data:
         test_num += 1
         result, eval_cost = replay(
             task, seed, data_path,
             action_repeat=action_repeat,
-            target_offset=target_offset,
+            sample_stride=sample_stride,
         )
         succ_num += 1 if result == 'success' else 0
         log(f"[{test_num:<3d}] Seed {seed} {result} after {eval_cost:.2f} s.\n"
@@ -419,7 +467,7 @@ def main():
         task,
         data=data,
         action_repeat=args_cli.action_repeat,
-        target_offset=args_cli.target_offset,
+        sample_stride=args_cli.sample_stride,
     )
     log(f"Final Result: {results['succ_num']}/{results['test_num']}({results['succ_num']/results['test_num']*100:.2f}%) success.")
     
