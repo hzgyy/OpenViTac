@@ -459,7 +459,7 @@ def eval_policy(
             while task.take_action_cnt < task.cfg.step_lim:
                 step_start = time.perf_counter()
                 observation = task._get_observations()
-                policy.eval(task, observation)
+                policy_result = policy.eval(task, observation)
                 step_cost = time.perf_counter() - step_start
                 timeout = args_cli.eval_step_timeout_seconds
                 if timeout is None:
@@ -473,6 +473,8 @@ def eval_policy(
                     )
                 if task.eval_success:
                     succ = True
+                    break
+                if isinstance(policy_result, dict) and policy_result.get('rollout_done', False):
                     break
                 if task.check_early_stop():
                     break

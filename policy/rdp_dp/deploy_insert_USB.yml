@@ -1,0 +1,13 @@
+policy_name: rdp_dp
+seed: 0
+instruction_file: null
+eval_step_timeout_seconds: 300
+
+rdp_dp:
+  checkpoint: reactive_diffusion_policy/data/outputs/2026.11.06/01.11.16_train_latent_diffusion_unet_image_openvitac_insert_usb_gelsight_rdp_60hz/checkpoints/latest.ckpt
+  device: cuda:0
+  control_freq: 60
+  exec_action_steps: 8
+  num_inference_steps: 8
+  tracker_backend: binary
+  pca_dir: reactive_diffusion_policy/data/PCA_Transform_GelSight
