@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 import torch
 
@@ -7,6 +9,10 @@ from .._base_policy import BasePolicy
 from .client import OpenPiClientRuntime, OpenPiServerConfig
 from .debug import save_openpi_observation_images
 from .transforms import (
+    DEFAULT_TACTILE_IMAGE_KEYS,
+    _get_tactile_image,
+    _to_numpy_image,
+    convert_image_color_order,
     openpi_obs_from_openvitac,
     relative_joint_chunk_to_abs_qpos8,
     sanitize_abs_joint_action,
@@ -139,6 +145,20 @@ class Policy(BasePolicy):
             raise ValueError("temporal_ensemble_space='delta_eef_qpos_rollout' 只能用于 delta_eef 模式。")
         self.temporal_ensemble_query_interval = self.open_loop_horizon
 
+        # Tactile history for TTT checkpoints (FlexPi OPENVITAC_CLOSED_LOOP_INTERFACE.md §5):
+        # observation/{left,right}_tactile_history = uint8 [N,H,W,3], oldest first, the last
+        # frame is the current one, consecutive frames 1/tactile_history_fps apart (60 Hz, the
+        # recording rate). Frames are kept at sensor resolution; the server resizes them.
+        self.send_tactile_history = bool(openpi_cfg.get("send_tactile_history", False))
+        self.tactile_history_frames = max(1, int(openpi_cfg.get("tactile_history_frames", 61)))
+        self.tactile_history_fps = float(openpi_cfg.get("tactile_history_fps", 60.0))
+        stride = openpi_cfg.get("tactile_history_stride", None)
+        self.tactile_history_stride = None if stride is None else max(1, int(stride))
+        self._tactile_history = {
+            side: deque(maxlen=self.tactile_history_frames) for side in ("left", "right")
+        }
+        self._tactile_history_last_step: int | None = None
+
         self.client = OpenPiClientRuntime(
             OpenPiServerConfig(
                 host=str(openpi_cfg.get("host", "")),
@@ -169,7 +189,8 @@ class Policy(BasePolicy):
             f"temporal_ensemble_horizon={self.temporal_ensemble_horizon}, "
             f"temporal_ensemble_query_interval={self.temporal_ensemble_query_interval}, "
             f"ensemble_K={self.temporal_ensemble_k}, "
-            f"temporal_ensemble_space={self.temporal_ensemble_space}"
+            f"temporal_ensemble_space={self.temporal_ensemble_space}, "
+            f"send_tactile_history={self.send_tactile_history}"
         )
 
     def eval(self, task, observation):
@@ -193,6 +214,8 @@ class Policy(BasePolicy):
             control_mode=self.control_mode,
             eef_state_mode=self.eef_state_mode,
         )
+        if self.send_tactile_history:
+            self._record_tactile_history(task, observation)
         if self._policy_step_index < self.debug_dump_first_n_obs:
             saved_paths = save_openpi_observation_images(
                 obs,
@@ -288,13 +311,80 @@ class Policy(BasePolicy):
         """
 
         if self._action_chunk is None or self._chunk_step >= self.open_loop_horizon:
-            self._action_chunk = self._normalize_server_chunk(self.client.infer(obs), obs, task)
+            self._action_chunk = self._normalize_server_chunk(self._infer(obs), obs, task)
             self._chunk_step = 0
             print(f"OpenPI action chunk: {self._action_chunk.shape}")
 
         action = np.asarray(self._action_chunk[self._chunk_step], dtype=np.float64)
         self._chunk_step += 1
         return action
+
+    def _infer(self, obs: dict) -> np.ndarray:
+        """Query the server, attaching the buffered tactile history when enabled."""
+
+        if self.send_tactile_history:
+            if self._tactile_history_last_step != self._policy_step_index:
+                raise RuntimeError(
+                    f"tactile history: request at policy step {self._policy_step_index} is off the "
+                    f"{self.tactile_history_stride}-step history grid, so its last frame would not be "
+                    "the current one; make open_loop_horizon a multiple of the stride."
+                )
+            obs = dict(obs)
+            for side in ("left", "right"):
+                obs[f"observation/{side}_tactile_history"] = np.stack(self._tactile_history[side], axis=0)
+        return self.client.infer(obs)
+
+    def _resolve_tactile_history_stride(self, task) -> int:
+        """Policy steps per history frame: (1/fps) / (sim dt * decimation * action repeat)."""
+
+        cfg = task.cfg
+        repeat = int(self.force_task_action_repeat or 1)
+        step_dt = float(cfg.sim.dt) * int(getattr(cfg, "decimation", 1)) * repeat
+        if self.tactile_history_stride is not None:
+            stride = self.tactile_history_stride
+        else:
+            ratio = (1.0 / self.tactile_history_fps) / step_dt
+            stride = int(round(ratio))
+            if stride < 1 or abs(ratio - stride) > 1e-6:
+                raise ValueError(
+                    f"tactile history: 1/{self.tactile_history_fps} s is not a whole number of policy "
+                    f"steps ({step_dt} s each); set openpi.tactile_history_stride explicitly."
+                )
+        tactile_frequency = getattr(cfg, "tactile_frequency", None)
+        if tactile_frequency is not None and stride % int(tactile_frequency) != 0:
+            raise ValueError(
+                f"tactile history: stride {stride} steps but the task renders tactile every "
+                f"{tactile_frequency} steps, so some history frames would be stale."
+            )
+        if self.open_loop_horizon % stride != 0:
+            raise ValueError(
+                f"tactile history: open_loop_horizon={self.open_loop_horizon} must be a multiple of "
+                f"the history stride {stride} so each request lands on a history frame."
+            )
+        print(
+            f"OpenPI tactile history: {self.tactile_history_frames} frames, one every {stride} "
+            f"policy steps ({stride * step_dt * 1000:.2f} ms)",
+            flush=True,
+        )
+        return stride
+
+    def _record_tactile_history(self, task, observation: dict) -> None:
+        """Append the current left/right tactile frames on the 60 Hz grid."""
+
+        if self.tactile_history_stride is None:
+            self.tactile_history_stride = self._resolve_tactile_history_stride(task)
+        if self._policy_step_index % self.tactile_history_stride != 0:
+            return
+        keys = tuple(self.tactile_image_keys or DEFAULT_TACTILE_IMAGE_KEYS)
+        for side in ("left", "right"):
+            image = _get_tactile_image(
+                observation,
+                sensor_candidates=(f"{side}_tactile", f"{side}_gsmini"),
+                image_key_candidates=keys,
+            )
+            frame = convert_image_color_order(_to_numpy_image(image), self.image_color_order)
+            self._tactile_history[side].append(np.array(frame, dtype=np.uint8, copy=True))
+        self._tactile_history_last_step = self._policy_step_index
 
     def _normalize_server_chunk(self, chunk: np.ndarray, obs: dict, task) -> np.ndarray:
         """Convert server action chunk into the action representation used for execution."""
@@ -333,7 +423,7 @@ class Policy(BasePolicy):
             or current_step not in self._action_predictions
         )
         if should_query:
-            chunk = self._normalize_server_chunk(self.client.infer(obs), obs, task)
+            chunk = self._normalize_server_chunk(self._infer(obs), obs, task)
             if self.temporal_ensemble_space == "delta_eef_qpos_rollout":
                 chunk = self._delta_eef_chunk_to_qpos_chunk(chunk, task)
             for offset, action in enumerate(chunk[: self.temporal_ensemble_horizon]):
@@ -420,6 +510,9 @@ class Policy(BasePolicy):
         self._chunk_step = 0
         self._policy_step_index = 0
         self._action_predictions.clear()
+        for frames in self._tactile_history.values():
+            frames.clear()
+        self._tactile_history_last_step = None
 
 
 def _optional_float(value) -> float | None:
